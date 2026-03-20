@@ -49,6 +49,7 @@ import type { GetReplyOptions, ReplyPayload } from "../types.js";
 import { formatAbortReplyText, tryFastAbortFromMessage } from "./abort.js";
 import { shouldBypassAcpDispatchForCommand, tryDispatchAcpReply } from "./dispatch-acp.js";
 import { shouldSkipDuplicateInbound } from "./inbound-dedupe.js";
+import { tryRunInboundScriptInterceptor } from "./inbound-script-interceptor.js";
 import type { ReplyDispatcher, ReplyDispatchKind } from "./reply-dispatcher.js";
 import { shouldSuppressReasoningPayload } from "./reply-payloads.js";
 import { isRoutableChannel, routeReply } from "./route-reply.js";
@@ -481,6 +482,45 @@ export async function dispatchReplyFromConfig(params: {
     }
 
     const shouldSendToolSummaries = ctx.ChatType !== "group" && ctx.CommandSource !== "native";
+
+    const intercepted = await tryRunInboundScriptInterceptor({ ctx });
+    if (intercepted.handled) {
+      let queuedFinal = false;
+      let routedFinalCount = 0;
+      for (const reply of intercepted.replies) {
+        const normalizedReply = { ...reply, isReasoning: false } satisfies ReplyPayload;
+        if (shouldRouteToOriginating && originatingChannel && originatingTo) {
+          const result = await routeReply({
+            payload: normalizedReply,
+            channel: originatingChannel,
+            to: originatingTo,
+            sessionKey: ctx.SessionKey,
+            accountId: ctx.AccountId,
+            threadId: ctx.MessageThreadId,
+            cfg,
+            isGroup,
+            groupId,
+          });
+          queuedFinal = result.ok || queuedFinal;
+          if (result.ok) {
+            routedFinalCount += 1;
+          }
+          if (!result.ok) {
+            logVerbose(
+              `dispatch-from-config: route-reply (interceptor) failed: ${result.error ?? "unknown error"}`,
+            );
+          }
+          continue;
+        }
+        queuedFinal = dispatcher.sendFinalReply(normalizedReply) || queuedFinal;
+      }
+      const counts = dispatcher.getQueuedCounts();
+      counts.final += routedFinalCount;
+      recordProcessed("completed", { reason: "inbound_interceptor" });
+      markIdle("message_completed");
+      return { queuedFinal, counts };
+    }
+
     const acpDispatch = await tryDispatchAcpReply({
       ctx,
       cfg,
